@@ -1,0 +1,443 @@
+# 电力智能系统 — 视觉引导机器人抓取
+
+基于深度学习的工业机器人视觉引导抓取系统，集成 **YOLOv8 目标检测**、**JAKA 协作机器人**、**Intel RealSense 深度相机**、**离线中文语音识别**，实现"所见即所得"的智能抓放操作。
+
+## 目录
+
+- [系统架构](#系统架构)
+- [硬件组成](#硬件组成)
+- [项目结构](#项目结构)
+- [环境要求](#环境要求)
+- [安装与配置](#安装与配置)
+- [快速开始](#快速开始)
+- [模块说明](#模块说明)
+- [标定流程](#标定流程)
+- [模型训练](#模型训练)
+- [数据标注](#数据标注)
+- [API 接口](#api-接口)
+- [常见问题](#常见问题)
+
+---
+
+## 系统架构
+
+```
+┌──────────────────────────────────────────────────────┐
+│                   操作员                              │
+│         🌐 Web 面板 (Flask)  │  🎤 语音命令          │
+└──────────────┬──────────────────┬────────────────────┘
+               │                  │
+       ┌───────▼───────┐  ┌──────▼──────────┐
+       │   Flask API   │  │  Vosk 语音识别   │
+       │  /api/grasp   │  │  (离线中文)      │
+       │  /api/place   │  └─────────────────┘
+       │  /api/home    │
+       │  /api/stop    │
+       └───────┬───────┘
+               │
+       ┌───────▼────────────────────────────┐
+       │         视觉引导抓取核心            │
+       │  ┌─────────────┐ ┌───────────────┐ │
+       │  │ YOLOv8 检测 │ │ 单应性矩阵    │ │
+       │  │ (目标识别)  │ │ (像素→坐标)   │ │
+       │  └─────────────┘ └───────────────┘ │
+       └───────┬────────────────────────────┘
+               │
+    ┌──────────┼──────────┐
+    │          │          │
+┌───▼───┐ ┌───▼───┐ ┌───▼────┐
+│RealSense│ │JAKA  │ │ 夹爪   │
+│ D435i  │ │机械臂 │ │控制器  │
+└────────┘ └───────┘ └────────┘
+```
+
+**工作流程**：相机采集 → YOLOv8 检测目标 → 单应性变换计算抓取点 → 机械臂执行抓取/放置
+
+---
+
+## 硬件组成
+
+| 设备    | 型号                    | 用途                          |
+| ----- | --------------------- | --------------------------- |
+| 协作机器人 | JAKA Zu 系列（六轴）        | 执行抓取与放置动作                   |
+| 深度相机  | Intel RealSense D435i | 彩色 + 深度图像采集（640×480, 30FPS） |
+| 夹爪    | 两指气动/电动夹具             | 通过数字输出 DO0/DO1 控制           |
+| 麦克风   | 标准 USB/内置麦克风          | 语音命令输入                      |
+
+> **注意**：机械臂默认 IP 为 `10.42.0.216`，需确保主机网络可达。
+
+---
+
+## 项目结构
+
+```
+DeepLearning/
+├── app.py                          # 主入口：Flask Web 服务 + REST API
+├── vision_guided_grasp_final.py    # 备选入口：OpenCV 窗口独立运行
+├── jaka_connect.py                 # 机械臂连接与电源管理
+├── gripper_controller.py           # 夹爪控制（4 种状态）
+├── voice_controller.py             # Vosk 离线中文语音识别
+│
+├── train_electronic.py             # YOLOv8 训练流水线
+├── label_tool.py                   # 交互式图像标注工具
+├── test_model.py                   # 实时模型测试
+│
+├── calibrate_15points.py           # 15 点手眼标定（含 RANSAC）
+├── calibrate_filtered.py           # 剔除异常点后的优化标定
+├── get_pixel_coords.py             # 采集像素坐标（标定用）
+├── get_robot_coords.py             # 采集机器人坐标（标定用）
+│
+├── save_snapshot.py                # RealSense 截图工具
+├── test_mic.py                     # 麦克风测试
+├── jaka_move_test.py               # 机械臂运动测试
+├── jaka_gripper_test.py            # 夹爪抓放测试
+│
+├── electronic_components/          # 训练数据集（~320 张图像）
+│   ├── data.yaml                   # 数据集配置
+│   ├── images/                     # 原始图像
+│   ├── labels/                     # YOLO 格式标签
+│   ├── train/                      # 80% 训练集
+│   └── val/                        # 20% 验证集
+│
+├── runs/detect/train/              # 训练输出
+│   ├── weights/best.pt             # 最佳模型权重
+│   ├── weights/last.pt            # 最后模型权重
+│   └── ...                         # 训练曲线、混淆矩阵等
+│
+├── vosk-model-cn-0.22/             # Vosk 中文语音模型
+├── templates/index.html            # Web 控制面板前端
+├── homography_matrix.npy           # 单应性矩阵（标定产出）
+├── yolov8n.pt                      # YOLOv8n 预训练权重
+├── jakaAPI.dll                     # JAKA 机器人 SDK（专有）
+├── jkrc.pyd                        # JAKA Python 绑定（专有）
+└── photo/                          # 相机截图存档
+```
+
+---
+
+## 环境要求
+
+- **操作系统**：Windows 10/11
+- **Python**：3.10+
+- **CUDA**（可选）：用于 YOLOv8 GPU 加速训练
+
+## 安装与配置
+
+### 1. 克隆并进入项目
+
+```bash
+cd "E:/电力智能系统/DeepLearning/DeepLearning"
+```
+
+### 2. 创建虚拟环境
+
+```bash
+python -m venv .venv
+.venv/Scripts/activate
+```
+
+### 3. 安装 Python 依赖
+
+```bash
+pip install ultralytics opencv-python pyrealsense2 flask flask-cors numpy pyaudio vosk
+```
+
+### 4. 验证硬件连接
+
+```bash
+# 检查 RealSense 相机
+python -c "import pyrealsense2 as rs; print(rs.context().devices)"
+
+# 检查机械臂连通性
+ping 10.42.0.216
+```
+
+### 5. 放置模型文件
+
+- `yolov8n.pt` — Ultralytics YOLOv8n 预训练权重（[官方下载](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt)）
+- `vosk-model-cn-0.22/` — Vosk 中文语音模型（[官方下载](https://alphacephei.com/vosk/models)）
+- `homography_matrix.npy` — 通过标定流程生成（见[标定流程](#标定流程)）
+
+---
+
+## 快速开始
+
+### 方式 A：Web 界面（推荐）
+
+```bash
+python app.py
+```
+
+浏览器打开 `http://localhost:5000`，可看到：
+
+- 🎥 实时相机画面（MJPEG 视频流）
+- 🎮 抓取 / 放置 / 回零 / 停止 按钮
+- 📋 实时操作日志
+- 🎤 语音命令监听（说"抓取"/"放置"/"回家"/"停止"）
+
+### 方式 B：OpenCV 窗口
+
+```bash
+python vision_guided_grasp_final.py
+```
+
+通过 OpenCV 窗口显示画面，鼠标点击选择放置位置，键盘控制操作。
+
+### 语音命令
+
+| 语音命令 | 功能        | 关键词         |
+| ---- | --------- | ----------- |
+| 抓取   | 检测目标并抓取   | 抓取 / 抓 / 拿起 |
+| 放置   | 将物体放到预定位置 | 放置 / 放 / 放下 |
+| 回家   | 机械臂回到安全位姿 | 回家 / 回      |
+| 停止   | 紧急停止所有动作  | 停止 / 停      |
+
+---
+
+## 模块说明
+
+### `app.py` — Web 服务主入口
+
+基于 Flask 的 Web 应用，提供：
+
+- **MJPEG 视频流**：`/video_feed` 端点，实时推流相机画面
+- **REST API**：`/api/grasp`、`/api/place`、`/api/home`、`/api/stop`
+- **日志推送**：`/api/logs` 端点，前端轮询获取操作日志
+- **初始化流程**：连接机械臂 → 上电 → 使能 → 启动相机 → 加载模型 → 启动语音识别
+
+### `jaka_connect.py` — 机械臂底层控制
+
+```python
+from jaka_connect import RobotPowerManager
+
+robot = RobotPowerManager(host="10.42.0.216")
+robot.connect()      # 建立 TCP 连接
+robot.power_on()     # 上电
+robot.enable()       # 使能
+# ... 执行操作 ...
+robot.shutdown()     # 安全关机
+```
+
+- 封装 JAKA SDK（`jkrc`），提供 `ensure_ok()` 返回码检查
+- 注册 `atexit` 和信号处理，确保异常退出时安全断开
+
+### `gripper_controller.py` — 夹爪状态控制
+
+| 状态    | DO0 | DO1 | 说明     |
+| ----- | --- | --- | ------ |
+| OPEN  | 0   | 0   | 完全张开   |
+| 60°   | 1   | 0   | 60 度夹持 |
+| 90°   | 1   | 1   | 90 度夹持 |
+| CLOSE | 1   | 1   | 全闭合/夹紧 |
+
+```python
+from gripper_controller import GripperController
+
+gripper = GripperController(robot)
+gripper.open()       # 张开
+gripper.close()      # 夹紧
+```
+
+### `voice_controller.py` — 离线语音识别
+
+```python
+from voice_controller import VoiceController
+
+vc = VoiceController(model_path="vosk-model-cn-0.22")
+vc.start()           # 启动后台监听线程
+command = vc.get_command()  # 获取最新命令
+```
+
+- 使用 Vosk 离线模型，无需联网
+- 后台线程非阻塞监听
+- 关键词匹配映射到标准命令
+
+---
+
+## 标定流程
+
+手眼标定用于建立像素坐标系与机器人基坐标系之间的映射关系。
+
+### 步骤 1：采集像素坐标
+
+```bash
+python get_pixel_coords.py
+```
+
+在相机画面中依次点击 15 个标定点，记录像素坐标。
+
+### 步骤 2：采集机器人坐标
+
+```bash
+python get_robot_coords.py
+```
+
+用示教器将机械臂 TCP 依次移动到与步骤 1 相同的 15 个物理点，按空格记录。
+
+### 步骤 3：计算单应性矩阵
+
+```bash
+# 使用全部 15 个点（含 RANSAC 剔除异常值）
+python calibrate_15points.py
+
+# 或使用筛选后的 12 个点（更高精度）
+python calibrate_filtered.py
+```
+
+- 算法：`cv2.findHomography`（RANSAC）
+- 输出：`homography_matrix.npy`（3×3 矩阵）
+- 验证标准：重投影误差 < 10 mm
+
+**坐标变换公式**：
+
+$$\begin{bmatrix} X_{robot} \\ Y_{robot} \\ 1 \end{bmatrix} = H_{3\times3} \cdot \begin{bmatrix} u_{pixel} \\ v_{pixel} \\ 1 \end{bmatrix}$$
+
+---
+
+## 模型训练
+
+### 数据集
+
+数据集位于 `electronic_components/`，包含 4 类电子元件（标签：`a`、`b`、`c`、`d`），约 320 张标注图像。
+
+### 重新训练
+
+```bash
+python train_electronic.py
+```
+
+该脚本会：
+
+1. 将数据按 80/20 拆分为训练集和验证集
+2. 生成 `data.yaml` 配置文件
+3. 从 `yolov8n.pt` 预训练权重开始训练
+
+**训练参数**（在脚本中配置）：
+
+| 参数   | 值               |
+| ---- | --------------- |
+| 模型   | YOLOv8n         |
+| 轮数   | 50              |
+| 图像尺寸 | 640×640         |
+| 批次大小 | 8               |
+| 设备   | CPU（可改为 `cuda`） |
+
+### 训练结果
+
+输出目录 `runs/detect/train/` 包含：
+
+- `weights/best.pt` — 验证集最优模型
+- `weights/last.pt` — 最后一轮模型
+- `results.png` — 训练曲线（loss、mAP 等）
+- `confusion_matrix.png` — 混淆矩阵
+
+---
+
+## 数据标注
+
+使用内置标注工具为新的训练图像添加边界框标签：
+
+```bash
+python label_tool.py
+```
+
+**操作说明**：
+
+| 操作    | 按键 / 方式   |
+| ----- | --------- |
+| 绘制边界框 | 鼠标拖拽      |
+| 输入类别名 | 在弹出的终端中输入 |
+| 下一张图  | `D`       |
+| 上一张图  | `A`       |
+| 退出    | `Q`       |
+
+**截图采集**（使用 RealSense 相机）：
+
+```bash
+python save_snapshot.py
+```
+
+---
+
+## API 接口
+
+Web 服务启动后，可通过 HTTP 调用以下接口：
+
+### `GET /video_feed`
+
+MJPEG 视频流，实时推送相机画面。
+
+### `POST /api/grasp`
+
+触发视觉引导抓取操作。
+
+**流程**：拍照 → YOLO 检测 → 坐标变换 → 移动到抓取点 → 闭合夹爪 → 抬起
+
+### `POST /api/place`
+
+触发放置操作。将已抓取的物体放到预定位置。
+
+### `POST /api/home`
+
+机械臂回到安全零位。
+
+### `POST /api/stop`
+
+紧急停止所有动作。
+
+### `GET /api/logs`
+
+获取最近的操作日志（JSON 格式），前端轮询频率约 500ms。
+
+---
+
+## 常见问题
+
+### Q: 机械臂无法连接
+
+- 确认 IP `10.42.0.216` 是否可达：`ping 10.42.0.216`
+- 确认 `jakaAPI.dll` 和 `jkrc.pyd` 在项目根目录，且与 Python 位数（64 位）一致
+- 检查机械臂是否处于远程控制模式
+
+### Q: RealSense 相机无法打开
+
+- 确认相机已通过 USB 连接并被系统识别
+- 运行测试：`python -c "import pyrealsense2 as rs; print(rs.context().devices)"`
+- 安装 Intel RealSense SDK 2.0（[官方下载](https://github.com/IntelRealSense/librealsense/releases)）
+
+### Q: 语音识别不工作
+
+- 确认 `vosk-model-cn-0.22/` 目录存在且完整
+- 运行 `python test_mic.py` 测试麦克风
+- 检查系统麦克风是否已启用，且为默认输入设备
+
+### Q: 训练时 `data.yaml` 路径错误
+
+编辑 `electronic_components/data.yaml`，将 `path` 字段改为当前实际路径：
+
+```yaml
+path: E:/电力智能系统/DeepLearning/DeepLearning/electronic_components
+train: train/images
+val: val/images
+names:
+  0: a
+  1: b
+  2: c
+  3: d
+```
+
+### Q: 抓取位置不准
+
+- 重新进行手眼标定（相机或机械臂移动后必须重新标定）
+- 确保标定点位覆盖整个工作区域
+- 检查单应性矩阵文件 `homography_matrix.npy` 是否存在且有效
+
+---
+
+## 许可证
+
+本项目使用的第三方模型和 SDK：
+
+- **YOLOv8**：[AGPL-3.0 License](https://github.com/ultralytics/ultralytics/blob/main/LICENSE)
+- **Vosk**：[Apache-2.0 License](https://github.com/alphacep/vosk-api/blob/master/COPYING)
+- **JAKA SDK**：专有软件，版权归 JAKA Robotics 所有
